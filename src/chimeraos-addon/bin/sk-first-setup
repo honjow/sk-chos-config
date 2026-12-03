@@ -94,9 +94,6 @@ kernel_version_ge() {
 
 pre_path=/usr/local/share/sk-pre
 
-decky_path=$pre_path/decky
-decky_file=$decky_path/PluginLoader
-decky_version_file=$decky_path/.loader.version
 decky_plugin_path=$pre_path/decky-plugins
 css_path=$pre_path/css
 css_hhd_path=$pre_path/css-hhd
@@ -276,57 +273,15 @@ function check_decky_enabled() {
     return 1
 }
 
-function install_decky() {
-    # only install decky if plugin_loader is enabled
-    if ! check_decky_enabled; then
-        log_warning "Decky is not enabled, skipping..."
-        return
-    fi
+function setup_preinstalled_decky() {
+    check_decky_enabled || return 0
 
-    # install decky from local
-    if [[ -f $decky_file ]]; then
-        log_info "Installing decky..."
-        if [[ -d "${HOMEBREW_FOLDER}/services" ]]; then
-            sudo rm -rf "${HOMEBREW_FOLDER}/services"
-        fi
-
-        mkdir -p "${HOMEBREW_FOLDER}/services"
-        mkdir -p "${HOMEBREW_FOLDER}/plugins"
-        mkdir -p "${HOMEBREW_FOLDER}/themes"
-        mkdir -p "${USER_DIR}/.local/share/Steam/"
-        touch "${USER_DIR}/.local/share/Steam/.cef-enable-remote-debugging"
-        [ -d "${USER_DIR}/.var/app/com.valvesoftware.Steam/data/Steam/" ] && touch "${USER_DIR}/.var/app/com.valvesoftware.Steam/data/Steam/.cef-enable-remote-debugging"
-
-        sudo cp $decky_file "${HOMEBREW_FOLDER}/services/PluginLoader"
-        sudo cp $decky_version_file "${HOMEBREW_FOLDER}/services/.loader.version"
-
-        sudo chmod +x "${HOMEBREW_FOLDER}/services/PluginLoader"
-
-        mkdir -p "${HOMEBREW_FOLDER}/services/.systemd"
-        cat >"${HOMEBREW_FOLDER}/services/.systemd/plugin_loader.service" <<-EOM
-[Unit]
-Description=SteamDeck Plugin Loader
-After=network-online.target
-Wants=network-online.target
-[Service]
-Type=simple
-User=root
-Restart=always
-ExecStart=${HOMEBREW_FOLDER}/services/PluginLoader
-WorkingDirectory=${HOMEBREW_FOLDER}/services
-KillSignal=SIGKILL
-Environment=PLUGIN_PATH=${HOMEBREW_FOLDER}/plugins
-Environment=UNPRIVILEGED_PATH=${HOMEBREW_FOLDER}
-Environment=PRIVILEGED_PATH=${HOMEBREW_FOLDER}
-Environment=LOG_LEVEL=INFO
-[Install]
-WantedBy=multi-user.target
-EOM
-        sudo cp "${HOMEBREW_FOLDER}/services/.systemd/plugin_loader.service" "/etc/systemd/system/plugin_loader.service"
-
-        # sudo systemctl daemon-reload
-        # sudo systemctl enable plugin_loader
-    fi
+    local steam_dir="$HOME/.local/share/Steam"
+    mkdir -p "${HOMEBREW_FOLDER}"/{plugins,themes} "$steam_dir" || return 1
+    touch "$steam_dir/.cef-enable-remote-debugging" || return 1
+    install_decky_plugins
+    setup_decky_plugins
+    systemctl --user start --no-block sk-decky-sync.path sk-decky-sync.service
 }
 
 function compare_version() {
@@ -478,8 +433,6 @@ function apply_default_config() {
 
 function setup_decky_plugins() {
     log_warning "Setting up decky plugins..."
-    sudo systemctl daemon-reload
-    sudo systemctl stop plugin_loader
     # 初始化部分 decky 插件的配置
     SETTINGS_PATH="${HOMEBREW_FOLDER}/settings"
 
@@ -510,7 +463,6 @@ function setup_decky_plugins() {
         fi
     done
 
-    sudo systemctl start plugin_loader
     log_success "Decky plugins setup completed"
 }
 
@@ -626,12 +578,6 @@ function device_quirks() {
         fi
     fi
     sudo frzr-tweaks
-}
-
-function restart_plugin_loader() {
-    log_info "restarting plugin_loader..."
-    sudo systemctl daemon-reload
-    sudo systemctl restart plugin_loader
 }
 
 function flatpak_auto_repo() {
@@ -905,11 +851,7 @@ function auto_reset_etc() {
 case $ACTION in
 "--update")
     copy_efi_drivers
-    install_decky
-    install_decky_plugins
-    # install_css_theme
-    setup_decky_plugins
-    restart_plugin_loader
+    setup_preinstalled_decky
     device_quirks
     update_udev_rules
     user_setup_after_update
@@ -922,11 +864,7 @@ case $ACTION in
     recopy_skel
     set_hostname
     copy_efi_drivers
-    install_decky
-    install_decky_plugins
-    # install_css_theme
-    setup_decky_plugins
-    restart_plugin_loader
+    setup_preinstalled_decky
     device_quirks
     update_udev_rules
     user_setup_after_update

@@ -1,0 +1,159 @@
+#!/usr/bin/python3
+"""Select the bundled Decky Loader for the installed native Steam frontend."""
+
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import sys
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urlsplit
+
+class SteamUI(HTMLParser):
+    esm = legacy = preload = legacy_bundle = False
+    def handle_starttag(self, tag, attrs):
+        a = {k: v or '' for k,v in attrs}
+        try:
+            path = urlsplit(a.get('src' if tag == 'script' else 'href', '')).path
+        except ValueError:
+            return
+        if tag == 'script' and path in ('/library.js','library.js'):
+            if a.get('type','').strip().lower() == 'module':
+                self.esm = True
+            elif 'defer' in a and a.get('type','').strip().lower() in ('', 'text/javascript', 'application/javascript'):
+                self.legacy = True
+        if tag == 'link' and 'modulepreload' in a.get('rel','').lower().split() and path.endswith('.js'):
+            self.preload = True
+        if tag == 'script' and 'defer' in a and path.lstrip('/').startswith('libraries/libraries~') and path.endswith('.js'):
+            self.legacy_bundle = True
+
+def detect(source):
+    ui = SteamUI()
+    ui.feed(source)
+    ui.close()
+    if ui.esm and ui.preload and not (ui.legacy or ui.legacy_bundle):
+        return 'esm'
+    if ui.legacy and ui.legacy_bundle and not (ui.esm or ui.preload):
+        return 'webpack'
+    return 'unknown'
+
+
+BUNDLES = Path('/usr/local/share/sk-pre/decky')
+SERVICE = 'plugin_loader.service'
+
+
+def frontend(index):
+    try:
+        with index.open('rb') as stream:
+            content = stream.read(1024 * 1024 + 1)
+        return detect(content.decode('utf-8')) if len(content) <= 1024 * 1024 else 'unknown'
+    except (OSError, UnicodeError):
+        return 'unknown'
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def sync(steam, services, bundles, restart):
+    slot = frontend(steam / 'steamui/index.html')
+    if slot == 'unknown':
+        print('Steam frontend unknown; leaving Decky unchanged')
+        return False
+    source = bundles / slot
+    if not source.is_dir():
+        print(f'No bundled Decky for {slot}; leaving existing Loader unchanged')
+        return False
+
+    version = (source / '.loader.version').read_text().strip()
+    checksum = (source / '.loader.sha256').read_text().strip()
+    if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-pre\d+)?', version) or not re.fullmatch(r'[a-f0-9]{64}', checksum):
+        raise ValueError(f'Invalid Decky metadata for {slot}')
+    services.mkdir(parents=True, exist_ok=True)
+    binary, marker = services / 'PluginLoader', services / '.loader.version'
+    with (services / '.sk-decky-sync.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Steam can replace its entry point while we wait for another invocation.
+        if frontend(steam / 'steamui/index.html') != slot:
+            return False
+        with tempfile.TemporaryDirectory(prefix='.sk-decky-', dir=services) as tmp:
+            stage = Path(tmp)
+            new = stage / 'PluginLoader'
+            # Check the installed bytes as well as the version so interrupted updates recover.
+            if binary.is_file() and os.access(binary, os.X_OK) and digest(binary) == checksum:
+                if not marker.is_file() or marker.read_text().strip() != version:
+                    (stage / 'version').write_text(version + '\n')
+                    os.replace(stage / 'version', marker)
+                return False
+            shutil.copyfile(source / 'PluginLoader', new)
+            if digest(new) != checksum:
+                raise ValueError(f'Bundled Decky checksum mismatch: {slot}/{version}')
+            new.chmod(0o755)
+            (stage / 'version').write_text(version + '\n')
+            if frontend(steam / 'steamui/index.html') != slot:
+                return False
+
+            had_binary = binary.is_file()
+            if had_binary:
+                shutil.copy2(binary, stage / 'previous')
+            os.replace(new, binary)
+            try:
+                restart()
+            except (OSError, subprocess.SubprocessError):
+                if had_binary:
+                    os.replace(stage / 'previous', binary)
+                    try:
+                        restart()
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                else:
+                    binary.unlink()
+                raise
+            os.replace(stage / 'version', marker)
+            print(f'Decky selected: {slot}/{version}')
+            return True
+
+
+def enabled():
+    status = subprocess.run(
+        ['/usr/bin/systemctl', 'is-enabled', SERVICE], text=True, capture_output=True, timeout=5,
+    )
+    return status.returncode == 0 and status.stdout.strip() in {'enabled', 'enabled-runtime'}
+
+
+def main():
+    if os.geteuid() == 0:
+        return 0
+    home = Path.home()
+    steam = home / '.local/share/Steam'
+    services = home / 'homebrew/services'
+    def restart():
+        if not enabled():
+            raise OSError('Decky disabled during setup')
+        command = ['/usr/bin/sudo', '-n', '/usr/bin/systemctl']
+        subprocess.run([*command, 'reset-failed', SERVICE], timeout=5)
+        subprocess.run([*command, 'restart', SERVICE], check=True, timeout=25)
+
+    try:
+        if not enabled():
+            return 0
+        workdir = subprocess.check_output(
+            ['/usr/bin/systemctl', 'show', '-p', 'WorkingDirectory', '--value', SERVICE],
+            text=True, timeout=5,
+        ).strip()
+        if Path(workdir) != services:
+            return 0  # This user's home is not the one served by Decky.
+        sync(steam, services, BUNDLES, restart)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f'Decky sync failed: {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

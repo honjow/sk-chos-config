@@ -1,0 +1,5 @@
+[Unit]
+Description=Watch the installed Steam frontend for Decky compatibility
+
+[Path]
+PathChanged=%h/.local/share/Steam/steamui/index.html

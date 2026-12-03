@@ -1,0 +1,6 @@
+[Unit]
+Description=Select the Decky Loader compatible with the installed Steam frontend
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sk-decky-sync
